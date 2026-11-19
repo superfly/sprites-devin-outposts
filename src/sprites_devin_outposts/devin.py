@@ -7,7 +7,10 @@ unknown value never breaks the loop.
 
 import json
 import logging
+from asyncio import sleep
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -16,6 +19,20 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger(__name__)
 
 PREFIX = "/opbeta/outposts"
+OPERATOR_MESSAGE_MAX_RETRY_DELAY_SECONDS = 10
+
+
+def _retry_after_seconds(value: str) -> float:
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except ValueError, OverflowError:
+            return 0
+    if retry_at.tzinfo is None:
+        return 0
+    return max(0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 class Metadata(BaseModel):
@@ -172,7 +189,18 @@ class DevinClient:
         response.raise_for_status()
 
     async def operator_message(self, session_id: str, message: str) -> None:
-        response = await self._http.post(
-            f"{PREFIX}/devins/{session_id}/operator-message", json={"message": message}
-        )
-        response.raise_for_status()
+        for backoff in (1, 2, None):
+            response = await self._http.post(
+                f"{PREFIX}/devins/{session_id}/operator-message",
+                json={"message": message},
+            )
+            # A 429 explicitly rejects the write. A timeout can mean it landed.
+            if response.status_code != httpx.codes.TOO_MANY_REQUESTS or backoff is None:
+                response.raise_for_status()
+                return
+            delay = max(
+                backoff, _retry_after_seconds(response.headers.get("Retry-After", ""))
+            )
+            if delay > OPERATOR_MESSAGE_MAX_RETRY_DELAY_SECONDS:
+                response.raise_for_status()
+            await sleep(delay)

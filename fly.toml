@@ -1,0 +1,13 @@
+app = 'sprites-devin-outposts'
+primary_region = 'dfw'
+
+# No [http_service]: the orchestrator only makes outbound calls, and must
+# stay running to watch the queue and renew claims. Run exactly one Machine:
+# a second one would share the acceptor id.
+
+[env]
+  LOG_LEVEL = 'INFO'
+
+[[vm]]
+  size = 'shared-cpu-1x'
+  memory = '256mb'

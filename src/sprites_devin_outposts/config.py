@@ -52,7 +52,9 @@ class Settings(BaseSettings):
     worker_start_limit: int = Field(default=5, ge=1)
     # Delete Sprites of sessions this orchestrator no longer holds (suspended
     # and never resumed, or lost) once they sit unused this long. 0 keeps them.
-    idle_sprite_ttl_hours: float = Field(default=7 * 24, ge=0)
+    # A session terminated while asleep has left the queue, so this is the only
+    # cleanup its Sprite gets.
+    idle_sprite_ttl_hours: float = Field(default=24, ge=0)
 
     @property
     def template_name(self) -> str:

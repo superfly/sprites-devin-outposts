@@ -16,6 +16,8 @@ The orchestrator is one always-on Fly Machine. It watches the outpost's queue an
 
 When a session **suspends**, the orchestrator removes the service, releases the claim and lets the Sprite go to sleep. A **resume** claims the session again and starts the worker in the same Sprite. If the Sprite was deleted, Devin shows an operator message asking the user to start a new session. When a session **terminates**, its Sprite is deleted. A failed provision releases the claim and deletes any Sprite it created. When a session leaves the queue, the orchestrator stops its worker and retains the Sprite according to `IDLE_SPRITE_TTL_HOURS`.
 
+Devin puts an idle session to sleep after a few minutes, and a sleeping session leaves the queue. If it is terminated while asleep, the orchestrator never sees the termination, so its Sprite is deleted only when `IDLE_SPRITE_TTL_HOURS` runs out. A longer TTL keeps sleeping sessions resumable for longer; a shorter one cleans up sooner. A session woken after its Sprite was deleted starts over in a new Sprite, or, when Devin marks the wake as a resume, gets a message asking the user to start a new session.
+
 Devin tracks claims by acceptor id. The orchestrator records the outpost and session in each session Sprite's Sprites 2 `external_group_id` and checks the current queue entry before collecting the Sprite. It adopts older template forks when serving or finishing the matching session. Older Sprites whose sessions already left the queue need manual cleanup because their ownership cannot be established.
 
 ## Deploy
@@ -47,7 +49,7 @@ Run exactly one Machine: a second one would share the acceptor id. Start a sessi
 | `TEMPLATE_SPRITE` | `<prefix>template` | The Sprite session Sprites are forked from. |
 | `TEMPLATE_SETUP` | empty | Shell commands run once in the template's worker directory before its checkpoint, such as `git clone https://github.com/acme/app repos/app`. Changing it makes a new checkpoint; existing Sprites keep working. |
 | `MAX_CONCURRENT_SESSIONS` | `10` | Sessions served at once. The rest wait in the queue. |
-| `IDLE_SPRITE_TTL_HOURS` | `168` | Delete Sprites of sessions no longer served after this long unused. `0` keeps them. |
+| `IDLE_SPRITE_TTL_HOURS` | `24` | Delete Sprites of sessions no longer served after this long unused. `0` keeps them. |
 | `WORKER_START_LIMIT` | `5` | Release a session whose worker failed to start this many times. |
 
 ## Network policy

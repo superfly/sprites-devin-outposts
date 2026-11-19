@@ -260,8 +260,13 @@ def test_worker_failure_still_restarts_a_live_session(clients):
     sprites.put_service.assert_awaited_once()
 
 
-def test_missing_resume_reports_to_devin_and_releases_without_forking(clients):
+@pytest.mark.parametrize("message_fails", [False, True])
+def test_missing_resume_reports_to_devin_and_releases_without_forking(
+    clients, message_fails
+):
     orchestrator, devin, sprites = clients
+    if message_fails:
+        devin.operator_message.side_effect = RuntimeError("429 Too Many Requests")
     pending = entry(SESSION, kind="resume")
     devin.list_all.return_value = ([pending], None)
     devin.claim.return_value = entry(
@@ -314,12 +319,32 @@ def test_provisioning_leaves_an_unrelated_sprite_with_the_same_name_alone(client
     devin.claim.return_value = ours(SESSION)
     sprites.get.return_value = sprite(orchestrator.name(SESSION))
 
-    asyncio.run(orchestrator.reconcile())
+    async def reconcile_twice():
+        await orchestrator.reconcile()
+        await orchestrator.reconcile()
 
+    asyncio.run(reconcile_twice())
+
+    # Given up after the first claim, rather than reclaimed every pass.
+    devin.claim.assert_awaited_once_with(SESSION)
     devin.release.assert_awaited_once_with(SESSION)
     sprites.set_external_group_id.assert_not_awaited()
     sprites.delete_service.assert_not_awaited()
     sprites.put_service.assert_not_awaited()
+    sprites.delete.assert_not_awaited()
+
+
+def test_serving_next_to_an_unrelated_sprite_releases_the_claim(clients):
+    orchestrator, devin, sprites = clients
+    devin.list_all.return_value = ([ours(SESSION)], None)
+    sprites.get.return_value = sprite(orchestrator.name(SESSION))
+
+    asyncio.run(orchestrator.reconcile())
+
+    devin.release.assert_awaited_once_with(SESSION)
+    assert not orchestrator.renewal_due(ours(SESSION, deadline=NOW))
+    devin.claim.assert_not_awaited()
+    sprites.get_service.assert_not_awaited()
     sprites.delete.assert_not_awaited()
 
 

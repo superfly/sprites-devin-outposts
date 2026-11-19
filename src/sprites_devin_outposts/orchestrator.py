@@ -39,6 +39,11 @@ CLEAN_EXIT_INTERVAL_SECONDS = 1
 STOPPED_SESSION_STATES = ("suspended", "terminated")
 GROUP_PREFIX = "devin-outposts:"
 
+
+class NotOwnedError(RuntimeError):
+    """A Sprite has the session's name but belongs to something else."""
+
+
 ActionKind = Literal["claim", "serve", "suspend", "terminate"]
 
 
@@ -261,7 +266,7 @@ class Orchestrator:
                 name, self.group_prefix + entry.session_id
             )
             return sprite
-        raise RuntimeError(f"Sprite {name} is not owned by session {entry.session_id}")
+        raise NotOwnedError(f"Sprite {name} is not owned by session {entry.session_id}")
 
     async def start_worker(self, claimed: QueueEntry) -> None:
         """Provision the session's Sprite and start devin-remote in it. On
@@ -286,12 +291,14 @@ class Orchestrator:
             if sprite is None:
                 if claimed.spec.kind == "resume":
                     logger.error("cannot resume %s: its Sprite is missing", session_id)
+                    # Before the message: if it fails, the release below must
+                    # not lead to a reclaim and a second message.
+                    self.given_up.add(session_id)
                     await self.devin.operator_message(
                         session_id,
                         "This session cannot resume because its Sprite and saved files "
                         "are missing. Start a new session to continue.",
                     )
-                    self.given_up.add(session_id)
                     await self._release(session_id)
                     return
                 await self.sprites.fork(
@@ -303,7 +310,9 @@ class Orchestrator:
                 )
             await self._provision(name, claimed)
             logger.info("serving %s in Sprite %s", session_id, name)
-        except Exception:
+        except Exception as e:
+            if isinstance(e, NotOwnedError):
+                self.given_up.add(session_id)
             try:
                 if created:
                     await self.sprites.delete(name)
@@ -363,7 +372,14 @@ class Orchestrator:
             return
         name = self.name(session_id)
         service = None
-        if await self._session_sprite(entry) is not None:
+        try:
+            sprite = await self._session_sprite(entry)
+        except NotOwnedError as e:
+            logger.error("giving up on %s: %s", session_id, e)
+            self.given_up.add(session_id)
+            await self._release(session_id)
+            return
+        if sprite is not None:
             service = await self.sprites.get_service(name, sandbox.SERVICE)
         runtime = (service or {}).get("runtime") or {}
         if runtime.get("running"):

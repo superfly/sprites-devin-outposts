@@ -1,6 +1,8 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from sprites_devin_outposts.__main__ import renew_claims
@@ -8,6 +10,7 @@ from sprites_devin_outposts.config import Settings
 from sprites_devin_outposts.devin import DevinClient, NetworkPolicy, QueueEntry
 from sprites_devin_outposts.orchestrator import (
     GC_GRACE_SECONDS,
+    SPRITE_CONFLICT_RECHECK_SECONDS,
     Action,
     Orchestrator,
     expired,
@@ -198,6 +201,57 @@ def test_collection_rechecks_after_stopping_a_worker(clients):
     sprites.delete.assert_not_awaited()
 
 
+def test_collection_starts_retention_when_worker_is_removed(clients, monkeypatch):
+    orchestrator, _devin, sprites = clients
+    orchestrator.settings.idle_sprite_ttl_hours = 24
+    owned = managed_sprite(orchestrator, has_worker=True)
+    old_ms = int((NOW - 48 * 3600) * 1000)
+    owned.update(created_at_ms=old_ms, updated_at_ms=old_ms)
+    idle = {**owned, "services": {}, "updated_at_ms": int(NOW * 1000)}
+    sprites.list_sprites.return_value = [owned]
+    sprites.get.side_effect = [owned, idle, idle]
+
+    async def check():
+        await orchestrator.reconcile()
+        sprites.delete_service.assert_awaited_once_with(owned["name"], SERVICE)
+        sprites.delete.assert_not_awaited()
+
+        sprites.list_sprites.return_value = [idle]
+        monkeypatch.setattr(
+            "sprites_devin_outposts.orchestrator.time.time",
+            lambda: NOW + 24 * 3600 + 1,
+        )
+        await orchestrator.reconcile()
+        sprites.delete.assert_awaited_once_with(owned["name"])
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_collection_deletes_a_terminated_sessions_sprite_only_if_still_owned(
+    clients, replaced
+):
+    orchestrator, devin, sprites = clients
+    orchestrator.settings.idle_sprite_ttl_hours = 0
+    owned = managed_sprite(orchestrator, has_worker=True)
+    idle = {**owned, "services": {}, "updated_at_ms": int(NOW * 1000)}
+    if replaced:
+        idle["external_group_id"] = "another-owner"
+    terminated = entry(SESSION, status="terminated")
+    devin.list_all.return_value = ([terminated], None)
+    devin.get.return_value = terminated
+    sprites.list_sprites.return_value = [owned]
+    sprites.get.side_effect = [owned, idle]
+
+    asyncio.run(orchestrator.reconcile())
+
+    sprites.delete_service.assert_awaited_once_with(owned["name"], SERVICE)
+    if replaced:
+        sprites.delete.assert_not_awaited()
+    else:
+        sprites.delete.assert_awaited_once_with(owned["name"])
+
+
 def test_disappeared_session_stops_worker_even_with_retention_disabled(clients):
     orchestrator, devin, sprites = clients
     orchestrator.settings.idle_sprite_ttl_hours = 0
@@ -260,24 +314,58 @@ def test_worker_failure_still_restarts_a_live_session(clients):
     sprites.put_service.assert_awaited_once()
 
 
-def test_missing_resume_reports_to_devin_and_releases_without_forking(clients):
+@pytest.mark.parametrize(
+    ("statuses", "retry_after", "delays"),
+    [
+        ([200], None, []),
+        ([429, 200], "3", [3]),
+        ([429, 429, 429], None, [1, 2]),
+        ([429], "60", []),
+        ([None], None, []),
+    ],
+)
+def test_missing_resume_reports_to_devin_and_releases_without_forking(
+    clients, monkeypatch, statuses, retry_after, delays
+):
     orchestrator, devin, sprites = clients
+    sleep = AsyncMock()
+    monkeypatch.setattr("sprites_devin_outposts.devin.sleep", sleep)
     pending = entry(SESSION, kind="resume")
     devin.list_all.return_value = ([pending], None)
     devin.claim.return_value = entry(
         SESSION, phase="claimed", acceptor=US, kind="resume"
     )
 
-    async def reconcile_twice():
-        await orchestrator.reconcile()
-        await orchestrator.reconcile()
+    requests = []
 
-    asyncio.run(reconcile_twice())
+    def respond(request):
+        status = statuses[len(requests)]
+        requests.append(request)
+        if status is None:
+            raise httpx.ReadTimeout("message delivery is unknown", request=request)
+        headers = {"Retry-After": retry_after} if retry_after else None
+        return httpx.Response(status, headers=headers)
+
+    async def check():
+        client = DevinClient("https://devin.example", "fixture", US)
+        await client.aclose()
+        async with httpx.AsyncClient(
+            base_url="https://devin.example", transport=httpx.MockTransport(respond)
+        ) as http:
+            monkeypatch.setattr(client, "_http", http)
+            devin.operator_message.side_effect = client.operator_message
+            await orchestrator.reconcile()
+            await orchestrator.reconcile()
+
+    asyncio.run(check())
 
     devin.claim.assert_awaited_once_with(SESSION)
     devin.operator_message.assert_awaited_once()
-    assert devin.operator_message.await_args.args[0] == SESSION
-    assert "Start a new session" in devin.operator_message.await_args.args[1]
+    assert len(requests) == len(statuses)
+    for request in requests:
+        assert request.url.path.endswith(f"/{SESSION}/operator-message")
+        assert "Start a new session" in json.loads(request.content)["message"]
+    assert [call.args[0] for call in sleep.await_args_list] == delays
     devin.release.assert_awaited_once_with(SESSION)
     sprites.fork.assert_not_awaited()
     sprites.delete.assert_not_awaited()
@@ -308,18 +396,75 @@ def test_resume_adopts_and_reuses_a_legacy_template_fork(clients):
     sprites.put_service.assert_awaited_once()
 
 
-def test_provisioning_leaves_an_unrelated_sprite_with_the_same_name_alone(clients):
+@pytest.mark.parametrize("already_claimed", [False, True])
+def test_sprite_name_conflict_rechecks_without_claiming_until_it_clears(
+    clients, monkeypatch, already_claimed
+):
     orchestrator, devin, sprites = clients
-    devin.list_all.return_value = ([entry(SESSION)], None)
-    devin.claim.return_value = ours(SESSION)
+    clock = 0
+    monkeypatch.setattr("sprites_devin_outposts.orchestrator.monotonic", lambda: clock)
+    pending = entry(SESSION)
+    claimed = ours(SESSION)
+    name = orchestrator.name(SESSION)
+    devin.list_all.return_value = ([claimed if already_claimed else pending], None)
+    devin.claim.return_value = claimed
+    sprites.get.return_value = sprite(name)
+    orchestrator.settings.worker_start_limit = 1
+
+    async def check():
+        nonlocal clock
+        await orchestrator.reconcile()
+        devin.release.assert_awaited_once_with(SESSION)
+        assert not orchestrator.renewal_due(ours(SESSION, deadline=NOW))
+        claim_attempts = 0 if already_claimed else 1
+        assert devin.claim.await_count == claim_attempts
+        sprites.get.assert_awaited_once_with(name)
+
+        devin.list_all.return_value = ([pending], None)
+        await orchestrator.reconcile()
+        sprites.get.assert_awaited_once_with(name)
+
+        clock += SPRITE_CONFLICT_RECHECK_SECONDS
+        await orchestrator.reconcile()
+        assert sprites.get.await_count == 2
+        assert devin.claim.await_count == claim_attempts
+        devin.release.assert_awaited_once_with(SESSION)
+        sprites.get_service.assert_not_awaited()
+        sprites.set_external_group_id.assert_not_awaited()
+        sprites.delete_service.assert_not_awaited()
+        sprites.put_service.assert_not_awaited()
+
+        sprites.get.return_value = None
+        await orchestrator.reconcile()
+        assert devin.claim.await_count == claim_attempts
+        assert sprites.get.await_count == 2
+
+        clock += SPRITE_CONFLICT_RECHECK_SECONDS
+        await orchestrator.reconcile()
+        assert devin.claim.await_count == claim_attempts + 1
+        sprites.fork.assert_awaited_once_with(
+            orchestrator.settings.template_name, orchestrator.template_checkpoint, name
+        )
+        sprites.put_service.assert_awaited_once()
+        sprites.delete.assert_not_awaited()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("status", ["suspended", "terminated"])
+def test_stopped_session_releases_its_claim_when_the_sprite_belongs_to_someone_else(
+    clients, status
+):
+    orchestrator, devin, sprites = clients
+    stopped = ours(SESSION, status)
+    devin.list_all.return_value = ([stopped], None)
+    devin.get.return_value = stopped
     sprites.get.return_value = sprite(orchestrator.name(SESSION))
 
     asyncio.run(orchestrator.reconcile())
 
     devin.release.assert_awaited_once_with(SESSION)
-    sprites.set_external_group_id.assert_not_awaited()
     sprites.delete_service.assert_not_awaited()
-    sprites.put_service.assert_not_awaited()
     sprites.delete.assert_not_awaited()
 
 

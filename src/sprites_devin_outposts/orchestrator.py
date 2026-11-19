@@ -22,6 +22,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Literal
 from weakref import WeakValueDictionary
 
@@ -36,8 +37,14 @@ KEEP_AWAKE_MS = 10 * 60 * 1000
 GC_GRACE_SECONDS = 15 * 60
 CLEAN_EXIT_CHECKS = 5
 CLEAN_EXIT_INTERVAL_SECONDS = 1
+SPRITE_CONFLICT_RECHECK_SECONDS = 60
 STOPPED_SESSION_STATES = ("suspended", "terminated")
 GROUP_PREFIX = "devin-outposts:"
+
+
+class NotOwnedError(RuntimeError):
+    """A Sprite has the session's name but belongs to something else."""
+
 
 ActionKind = Literal["claim", "serve", "suspend", "terminate"]
 
@@ -119,6 +126,7 @@ class Orchestrator:
     # restart only resets the limit.
     starts: dict[str, int] = field(default_factory=dict)
     given_up: set[str] = field(default_factory=set)
+    sprite_conflict_retry_at: dict[str, float] = field(default_factory=dict, init=False)
     claim_locks: WeakValueDictionary[str, asyncio.Lock] = field(
         default_factory=WeakValueDictionary, init=False
     )
@@ -156,6 +164,7 @@ class Orchestrator:
         return (
             self.owns_claim(entry)
             and entry.session_id not in self.given_up
+            and entry.session_id not in self.sprite_conflict_retry_at
             and entry.status.session_status not in STOPPED_SESSION_STATES
             and (
                 deadline is None
@@ -195,11 +204,23 @@ class Orchestrator:
     async def reconcile(self) -> None:
         entries, _ = await self.devin.list_all(self.outpost_id)
         by_id = {entry.session_id: entry for entry in entries}
+        for session_id in self.sprite_conflict_retry_at.keys() - by_id.keys():
+            del self.sprite_conflict_retry_at[session_id]
+        now = monotonic()
+        await asyncio.gather(
+            *(
+                self._recheck_sprite_conflict(entry)
+                for session_id, retry_at in self.sprite_conflict_retry_at.items()
+                if retry_at <= now
+                and (entry := by_id[session_id]).status.phase == "pending"
+                and entry.status.session_status not in STOPPED_SESSION_STATES
+            )
+        )
         actions = plan(
             entries,
             acceptor_id=self.devin.acceptor_id,
             max_concurrent=self.settings.max_concurrent_sessions,
-            skip=self.given_up,
+            skip=self.given_up.union(self.sprite_conflict_retry_at),
         )
         results = await asyncio.gather(
             *(self._apply(action, by_id[action.session_id]) for action in actions),
@@ -242,7 +263,9 @@ class Orchestrator:
         logger.info("claimed %s (%s)", entry.session_id, claimed.spec.kind)
         await self.start_worker(claimed)
 
-    async def _session_sprite(self, entry: QueueEntry) -> dict | None:
+    async def _session_sprite(
+        self, entry: QueueEntry, *, adopt_legacy: bool = True
+    ) -> dict | None:
         """Read an owned Sprite, migrating legacy template forks for known sessions."""
         name = self.name(entry.session_id)
         sprite = await self.sprites.get(name)
@@ -257,11 +280,35 @@ class Orchestrator:
             == f"default/{self.settings.template_name}"
             and (origin.get("checkpoint_id") or "").startswith("outpost-template-")
         ):
-            await self.sprites.set_external_group_id(
-                name, self.group_prefix + entry.session_id
-            )
+            if adopt_legacy:
+                await self.sprites.set_external_group_id(
+                    name, self.group_prefix + entry.session_id
+                )
             return sprite
-        raise RuntimeError(f"Sprite {name} is not owned by session {entry.session_id}")
+        raise NotOwnedError(f"Sprite {name} is not owned by session {entry.session_id}")
+
+    async def _release_conflicting_claim(
+        self, session_id: str, conflict: NotOwnedError
+    ) -> None:
+        logger.warning("releasing %s: %s", session_id, conflict)
+        self.sprite_conflict_retry_at[session_id] = (
+            monotonic() + SPRITE_CONFLICT_RECHECK_SECONDS
+        )
+        await self._release(session_id)
+
+    async def _recheck_sprite_conflict(self, entry: QueueEntry) -> None:
+        try:
+            await self._session_sprite(entry, adopt_legacy=False)
+        except NotOwnedError:
+            pass
+        except Exception:
+            logger.exception("could not recheck the Sprite for %s", entry.session_id)
+        else:
+            self.sprite_conflict_retry_at.pop(entry.session_id, None)
+            return
+        self.sprite_conflict_retry_at[entry.session_id] = (
+            monotonic() + SPRITE_CONFLICT_RECHECK_SECONDS
+        )
 
     async def start_worker(self, claimed: QueueEntry) -> None:
         """Provision the session's Sprite and start devin-remote in it. On
@@ -286,12 +333,13 @@ class Orchestrator:
             if sprite is None:
                 if claimed.spec.kind == "resume":
                     logger.error("cannot resume %s: its Sprite is missing", session_id)
+                    # Keep message retries independent of session claims.
+                    self.given_up.add(session_id)
                     await self.devin.operator_message(
                         session_id,
                         "This session cannot resume because its Sprite and saved files "
                         "are missing. Start a new session to continue.",
                     )
-                    self.given_up.add(session_id)
                     await self._release(session_id)
                     return
                 await self.sprites.fork(
@@ -303,6 +351,9 @@ class Orchestrator:
                 )
             await self._provision(name, claimed)
             logger.info("serving %s in Sprite %s", session_id, name)
+        except NotOwnedError as conflict:
+            self.starts[session_id] = starts - 1
+            await self._release_conflicting_claim(session_id, conflict)
         except Exception:
             try:
                 if created:
@@ -358,12 +409,17 @@ class Orchestrator:
     async def serve(self, entry: QueueEntry) -> None:
         """Keep a running session of ours served."""
         session_id = entry.session_id
-        if session_id in self.given_up:
+        if session_id in self.given_up or session_id in self.sprite_conflict_retry_at:
             await self._release(session_id)
             return
         name = self.name(session_id)
         service = None
-        if await self._session_sprite(entry) is not None:
+        try:
+            sprite = await self._session_sprite(entry)
+        except NotOwnedError as conflict:
+            await self._release_conflicting_claim(session_id, conflict)
+            return
+        if sprite is not None:
             service = await self.sprites.get_service(name, sandbox.SERVICE)
         runtime = (service or {}).get("runtime") or {}
         if runtime.get("running"):
@@ -408,17 +464,22 @@ class Orchestrator:
                 await self._stop_worker(name)
             self.starts.pop(session_id, None)
             self.given_up.discard(session_id)
+            self.sprite_conflict_retry_at.pop(session_id, None)
             return
         if not self.inactive(current) and not (
             self.owns_claim(current)
             and current.status.session_status in STOPPED_SESSION_STATES
         ):
             return
-        sprite = await self._session_sprite(current)
+        try:
+            sprite = await self._session_sprite(current)
+        except NotOwnedError:
+            sprite = None
         if current.status.session_status == "terminated":
             if sprite is not None:
                 await self.sprites.delete(name)
             self.given_up.discard(session_id)
+            self.sprite_conflict_retry_at.pop(session_id, None)
         elif sprite is not None:
             await self._stop_worker(name)
         if self.owns_claim(current):
@@ -471,6 +532,10 @@ class Orchestrator:
             return
         if sandbox.SERVICE in (sprite.get("services") or {}):
             await self._stop_worker(name)
+            # Removing the service updates the Sprite's last-use timestamp.
+            sprite = await self.sprites.get(name)
+            if sprite is None or self.sprite_session(sprite) != session_id:
+                return
             current = await self.devin.get(session_id)
         if self.inactive(current) and expired(
             sprite, current, now=time.time(), idle_ttl_seconds=ttl

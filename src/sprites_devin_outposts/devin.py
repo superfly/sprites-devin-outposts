@@ -98,13 +98,17 @@ class DevinClient:
                 )
             params = {"after": page["end_cursor"]}
 
-    async def list_all(self, outpost_id: str) -> tuple[list[QueueEntry], str | None]:
+    async def list_all(
+        self, outpost_id: str, *, owned_claims: bool = False
+    ) -> tuple[list[QueueEntry], str | None]:
         """Every queue entry of the outpost, and the cursor to watch from.
 
         Pages can repeat an entry at their boundary; later pages win.
         """
         entries: dict[str, QueueEntry] = {}
         params = {"outpost": outpost_id, "first": "200"}
+        if owned_claims:
+            params.update(phase="claimed", acceptor_id=self.acceptor_id)
         while True:
             response = await self._http.get(f"{PREFIX}/devins", params=params)
             response.raise_for_status()
@@ -146,13 +150,12 @@ class DevinClient:
         return QueueEntry.model_validate(response.json())
 
     async def claim(self, session_id: str) -> QueueEntry | None:
-        """Claim, or renew our claim on, a session. None when another
-        acceptor holds it (409)."""
+        """Claim or renew a session. None if it disappeared or we lost the race."""
         response = await self._http.post(
             f"{PREFIX}/devins/{session_id}/claim",
             json={"acceptor_id": self.acceptor_id},
         )
-        if response.status_code == 409:
+        if response.status_code in (404, 409):
             return None
         response.raise_for_status()
         return QueueEntry.model_validate(response.json())
@@ -166,4 +169,10 @@ class DevinClient:
         )
         if response.status_code in (404, 409):
             return
+        response.raise_for_status()
+
+    async def operator_message(self, session_id: str, message: str) -> None:
+        response = await self._http.post(
+            f"{PREFIX}/devins/{session_id}/operator-message", json={"message": message}
+        )
         response.raise_for_status()

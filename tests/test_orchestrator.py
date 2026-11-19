@@ -1,14 +1,25 @@
-from sprites_devin_outposts.devin import NetworkPolicy, QueueEntry
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from sprites_devin_outposts.__main__ import renew_claims
+from sprites_devin_outposts.config import Settings
+from sprites_devin_outposts.devin import DevinClient, NetworkPolicy, QueueEntry
 from sprites_devin_outposts.orchestrator import (
     GC_GRACE_SECONDS,
     Action,
-    collectable,
+    Orchestrator,
+    expired,
     plan,
 )
-from sprites_devin_outposts.sandbox import network_rules, sprite_name
+from sprites_devin_outposts.sandbox import SERVICE, network_rules, sprite_name
+from sprites_devin_outposts.sprites import SpritesClient
 
 US = "sprites-us"
 NOW = 1_800_000_000.0
+OUTPOST = "outpost_env-1"
+SESSION = "devin-test"
 
 
 def entry(
@@ -20,21 +31,24 @@ def entry(
     deadline=None,
     created=0.0,
     updated=0.0,
+    kind="new",
+    outpost=OUTPOST,
 ) -> QueueEntry:
     return QueueEntry.model_validate(
         {
             "metadata": {
                 "session_id": session_id,
-                "outpost_id": "outpost_env-1",
+                "outpost_id": outpost,
                 "created_at": created,
                 "updated_at": updated,
             },
-            "spec": {"kind": "new", "platform": "linux"},
+            "spec": {"kind": kind, "platform": "linux"},
             "status": {
                 "phase": phase,
                 "acceptor_id": acceptor,
                 "claim_deadline": deadline,
                 "session_status": status,
+                "connect_token": "fixture-token",
             },
         }
     )
@@ -49,8 +63,6 @@ def run_plan(entries, max_concurrent=10, skip=frozenset()):
         entries,
         acceptor_id=US,
         max_concurrent=max_concurrent,
-        now=NOW,
-        renew_margin=90,
         skip=skip,
     )
 
@@ -99,17 +111,6 @@ def test_leaves_other_acceptors_claims_and_skipped_sessions_alone():
     assert run_plan(entries, skip={"devin-gave-up"}) == []
 
 
-def test_renews_only_inside_the_margin():
-    entries = [
-        ours("devin-soon", deadline=NOW + 89),
-        ours("devin-later", deadline=NOW + 91),
-    ]
-    assert run_plan(entries) == [
-        Action("serve", "devin-soon", renew=True),
-        Action("serve", "devin-later", renew=False),
-    ]
-
-
 def sprite(name, created=NOW - 2 * GC_GRACE_SECONDS, updated=None):
     return {
         "name": name,
@@ -118,42 +119,287 @@ def sprite(name, created=NOW - 2 * GC_GRACE_SECONDS, updated=None):
     }
 
 
-def test_collects_terminated_at_once_and_idle_unknown_after_ttl():
-    p = "outpost-"
-    entries = [
-        entry("devin-done", status="terminated", updated=NOW),
-        entry("devin-live", "claimed", "running", acceptor=US, updated=NOW - 10**7),
-        entry("devin-asleep", status="suspended", updated=NOW - 100),
-    ]
-    sprites = [
-        sprite("outpost-devin-done", updated=NOW),
-        sprite("outpost-devin-live", updated=NOW - 10**7),
-        sprite("outpost-devin-asleep", updated=NOW - 10**7),
-        sprite("outpost-devin-gone-stale", created=NOW - 10**7, updated=NOW - 3601),
-        sprite("outpost-devin-gone-fresh", created=NOW - 10**7, updated=NOW - 3599),
-        sprite("outpost-devin-just-forked", created=NOW - 60),
-        sprite("outpost-template", updated=NOW - 10**7),
-        sprite("someone-else", updated=NOW - 10**7),
-    ]
-    doomed = collectable(
-        sprites,
-        entries,
-        prefix=p,
-        template="outpost-template",
-        now=NOW,
-        idle_ttl_seconds=3600,
-    )
-    # A running session's Sprite is never idle-collected however old, and a
-    # suspended one counts its queue entry's last change as use.
-    assert doomed == ["outpost-devin-done", "outpost-devin-gone-stale"]
+def test_retention_uses_latest_activity_and_protects_new_sprites():
+    stale = sprite("outpost-devin-stale", created=NOW - 10**7, updated=NOW - 3601)
+    recently_suspended = entry("devin-stale", status="suspended", updated=NOW - 100)
+    fresh = sprite("outpost-devin-fresh", created=NOW - 60)
+    assert expired(stale, None, now=NOW, idle_ttl_seconds=3600)
+    assert not expired(stale, recently_suspended, now=NOW, idle_ttl_seconds=3600)
+    assert not expired(fresh, None, now=NOW, idle_ttl_seconds=1)
 
 
 def test_ttl_zero_keeps_everything_but_terminated():
-    entries = [entry("devin-done", status="terminated")]
-    sprites = [sprite("outpost-devin-done"), sprite("outpost-devin-gone", updated=0)]
-    assert collectable(
-        sprites, entries, prefix="outpost-", template="t", now=NOW, idle_ttl_seconds=0
-    ) == ["outpost-devin-done"]
+    sprite_data = sprite("outpost-devin-done")
+    terminated = entry("devin-done", status="terminated")
+    assert expired(sprite_data, terminated, now=NOW, idle_ttl_seconds=0)
+    assert not expired(sprite_data, None, now=NOW, idle_ttl_seconds=0)
+
+
+@pytest.fixture
+def clients(monkeypatch):
+    monkeypatch.setattr("sprites_devin_outposts.orchestrator.time.time", lambda: NOW)
+    devin = AsyncMock(spec=DevinClient, acceptor_id=US)
+    devin.list_all.return_value = ([], None)
+    devin.get.return_value = None
+    sprites = AsyncMock(spec=SpritesClient)
+    sprites.list_sprites.return_value = []
+    sprites.get.return_value = None
+    settings = Settings(
+        outpost=OUTPOST,
+        devin_outposts_token="fixture",
+        sprite_token="fixture",
+        acceptor_id=US,
+        idle_sprite_ttl_hours=1,
+    )
+    orchestrator = Orchestrator(settings, devin, sprites, OUTPOST, "checkpoint")
+    return orchestrator, devin, sprites
+
+
+def managed_sprite(orchestrator, session_id=SESSION, *, has_worker=False):
+    return {
+        **sprite(orchestrator.name(session_id), created=NOW - 7200),
+        "external_group_id": orchestrator.group_prefix + session_id,
+        "services": {SERVICE: {}} if has_worker else {},
+    }
+
+
+def test_collection_checks_ownership_and_rechecks_session_before_deleting(clients):
+    orchestrator, devin, sprites = clients
+    resumed = managed_sprite(orchestrator, "devin-resumed")
+    expired_sprite = managed_sprite(orchestrator, "devin-expired")
+    foreign = {
+        **managed_sprite(orchestrator, "devin-foreign"),
+        "external_group_id": "devin-outposts:outpost_env-2:devin-foreign",
+    }
+    unmarked = sprite(orchestrator.name("devin-unmarked"), created=NOW - 7200)
+    sprites.list_sprites.return_value = [foreign, unmarked, resumed, expired_sprite]
+    sprites.get.side_effect = [resumed, expired_sprite]
+    devin.get.side_effect = [entry("devin-resumed", kind="resume"), None]
+
+    asyncio.run(orchestrator.reconcile())
+
+    assert [call.args for call in devin.get.await_args_list] == [
+        ("devin-resumed",),
+        ("devin-expired",),
+    ]
+    sprites.delete.assert_awaited_once_with(expired_sprite["name"])
+
+
+def test_collection_rechecks_after_stopping_a_worker(clients):
+    orchestrator, devin, sprites = clients
+    owned = managed_sprite(orchestrator, has_worker=True)
+    sprites.list_sprites.return_value = [owned]
+    sprites.get.return_value = owned
+    devin.get.side_effect = [None, entry(SESSION, kind="resume")]
+
+    asyncio.run(orchestrator.reconcile())
+
+    sprites.delete_service.assert_awaited_once_with(owned["name"], SERVICE)
+    sprites.delete.assert_not_awaited()
+
+
+def test_disappeared_session_stops_worker_even_with_retention_disabled(clients):
+    orchestrator, devin, sprites = clients
+    orchestrator.settings.idle_sprite_ttl_hours = 0
+    owned = managed_sprite(orchestrator, has_worker=True)
+    sprites.list_sprites.return_value = [owned]
+    sprites.get.return_value = owned
+
+    asyncio.run(orchestrator.reconcile())
+
+    sprites.delete_service.assert_awaited_once_with(owned["name"], SERVICE)
+    sprites.release_keep_awake.assert_awaited_once_with(owned["name"])
+    sprites.delete.assert_not_awaited()
+    devin.release.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stopped", ["suspended", "terminated", None])
+def test_clean_exit_waits_for_the_queue_to_catch_up(clients, monkeypatch, stopped):
+    orchestrator, devin, sprites = clients
+    monkeypatch.setattr(
+        "sprites_devin_outposts.orchestrator.CLEAN_EXIT_INTERVAL_SECONDS", 0
+    )
+    running = ours(SESSION)
+    devin.list_all.return_value = ([running], None)
+    devin.get.side_effect = [running, ours(SESSION, stopped) if stopped else None]
+    owned = managed_sprite(orchestrator, has_worker=True)
+    sprites.get.return_value = owned
+    sprites.get_service.return_value = {
+        "runtime": {"running": False, "last_exit_status": 0}
+    }
+
+    asyncio.run(orchestrator.reconcile())
+
+    assert devin.get.await_count == 2
+    devin.claim.assert_not_awaited()
+    sprites.put_service.assert_not_awaited()
+    if stopped == "terminated":
+        sprites.delete.assert_awaited_once_with(owned["name"])
+    else:
+        sprites.delete_service.assert_awaited_once_with(owned["name"], SERVICE)
+        sprites.delete.assert_not_awaited()
+    if stopped is None:
+        devin.release.assert_not_awaited()
+    else:
+        devin.release.assert_awaited_once_with(SESSION)
+
+
+def test_worker_failure_still_restarts_a_live_session(clients):
+    orchestrator, devin, sprites = clients
+    running = ours(SESSION)
+    devin.list_all.return_value = ([running], None)
+    devin.claim.return_value = running
+    sprites.get.return_value = managed_sprite(orchestrator, has_worker=True)
+    sprites.get_service.return_value = {
+        "runtime": {"running": False, "last_exit_status": 1}
+    }
+
+    asyncio.run(orchestrator.reconcile())
+
+    devin.claim.assert_awaited_once_with(SESSION)
+    sprites.put_service.assert_awaited_once()
+
+
+def test_missing_resume_reports_to_devin_and_releases_without_forking(clients):
+    orchestrator, devin, sprites = clients
+    pending = entry(SESSION, kind="resume")
+    devin.list_all.return_value = ([pending], None)
+    devin.claim.return_value = entry(
+        SESSION, phase="claimed", acceptor=US, kind="resume"
+    )
+
+    async def reconcile_twice():
+        await orchestrator.reconcile()
+        await orchestrator.reconcile()
+
+    asyncio.run(reconcile_twice())
+
+    devin.claim.assert_awaited_once_with(SESSION)
+    devin.operator_message.assert_awaited_once()
+    assert devin.operator_message.await_args.args[0] == SESSION
+    assert "Start a new session" in devin.operator_message.await_args.args[1]
+    devin.release.assert_awaited_once_with(SESSION)
+    sprites.fork.assert_not_awaited()
+    sprites.delete.assert_not_awaited()
+    sprites.put_service.assert_not_awaited()
+
+
+def test_resume_adopts_and_reuses_a_legacy_template_fork(clients):
+    orchestrator, devin, sprites = clients
+    devin.list_all.return_value = ([entry(SESSION, kind="resume")], None)
+    devin.claim.return_value = entry(
+        SESSION, phase="claimed", acceptor=US, kind="resume"
+    )
+    name = orchestrator.name(SESSION)
+    sprites.get.return_value = {
+        **sprite(name),
+        "fork_origin": {
+            "source_compute_ref": f"default/{orchestrator.settings.template_name}",
+            "checkpoint_id": "outpost-template-1234",
+        },
+    }
+
+    asyncio.run(orchestrator.reconcile())
+
+    sprites.set_external_group_id.assert_awaited_once_with(
+        name, orchestrator.group_prefix + SESSION
+    )
+    sprites.fork.assert_not_awaited()
+    sprites.put_service.assert_awaited_once()
+
+
+def test_provisioning_leaves_an_unrelated_sprite_with_the_same_name_alone(clients):
+    orchestrator, devin, sprites = clients
+    devin.list_all.return_value = ([entry(SESSION)], None)
+    devin.claim.return_value = ours(SESSION)
+    sprites.get.return_value = sprite(orchestrator.name(SESSION))
+
+    asyncio.run(orchestrator.reconcile())
+
+    devin.release.assert_awaited_once_with(SESSION)
+    sprites.set_external_group_id.assert_not_awaited()
+    sprites.delete_service.assert_not_awaited()
+    sprites.put_service.assert_not_awaited()
+    sprites.delete.assert_not_awaited()
+
+
+def test_claims_renew_while_sprite_operations_are_blocked(clients):
+    orchestrator, devin, sprites = clients
+    near = ours(SESSION, deadline=NOW + 25)
+    far = ours("devin-far", deadline=NOW + 200)
+    pending = entry("devin-new")
+    devin.list_all.side_effect = lambda _outpost, owned_claims=False: (
+        [near, far] if owned_claims else [near, far, pending],
+        None,
+    )
+    devin.get.return_value = near
+
+    async def check():
+        keep_awake_started = asyncio.Event()
+        fork_started = asyncio.Event()
+        release_sprite_calls = asyncio.Event()
+        renewed = asyncio.Event()
+
+        async def claim(session_id):
+            if session_id == near.session_id:
+                renewed.set()
+                return near
+            assert session_id == pending.session_id
+            return ours(session_id)
+
+        async def keep_awake(*_args):
+            keep_awake_started.set()
+            await release_sprite_calls.wait()
+
+        async def fork(*_args):
+            fork_started.set()
+            await release_sprite_calls.wait()
+
+        devin.claim.side_effect = claim
+        sprites.get.side_effect = lambda name: next(
+            (
+                managed_sprite(orchestrator, s.session_id)
+                for s in (near, far)
+                if orchestrator.name(s.session_id) == name
+            ),
+            None,
+        )
+        sprites.get_service.return_value = {"runtime": {"running": True}}
+        sprites.keep_awake.side_effect = keep_awake
+        sprites.fork.side_effect = fork
+
+        reconcile = asyncio.create_task(orchestrator.reconcile())
+        async with asyncio.timeout(2):
+            await keep_awake_started.wait()
+            await fork_started.wait()
+            renewer = asyncio.create_task(renew_claims(orchestrator))
+            try:
+                await renewed.wait()
+                assert not reconcile.done()
+                devin.get.assert_awaited_once_with(near.session_id)
+            finally:
+                renewer.cancel()
+                await asyncio.gather(renewer, return_exceptions=True)
+                release_sprite_calls.set()
+                await reconcile
+
+        sprites.set_external_group_id.assert_awaited_once_with(
+            orchestrator.name(pending.session_id),
+            orchestrator.group_prefix + pending.session_id,
+        )
+
+    asyncio.run(check())
+
+
+def test_renewal_does_not_reclaim_an_entry_released_since_the_list(clients):
+    orchestrator, devin, _sprites = clients
+    devin.list_all.return_value = ([ours(SESSION, deadline=NOW + 25)], None)
+    devin.get.return_value = entry(SESSION)
+
+    asyncio.run(orchestrator.renew_claims())
+
+    devin.get.assert_awaited_once_with(SESSION)
+    devin.claim.assert_not_awaited()
 
 
 def rules(allow, enabled=True):

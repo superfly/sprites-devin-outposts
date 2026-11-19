@@ -14,9 +14,9 @@ The orchestrator is one always-on Fly Machine. It watches the outpost's queue an
 4. Runs `devin-remote serve` as the Sprite service `devin-remote`, following the [spawn contract](https://docs.devin.ai/cloud/outposts/reference#spawn-contract): a clean environment, a per-session `DEVIN_REMOTE_STATE_DIR`, and the connect token in a `0600` file, never in the service definition.
 5. Renews the claim before its deadline, and holds the Sprite awake with a keep-awake lease while the session runs.
 
-When a session **suspends**, the orchestrator removes the service, releases the claim and lets the Sprite go to sleep. A **resume** claims the session again and starts the worker in the same Sprite. When a session **terminates**, its Sprite is deleted. A failed provision releases the claim and deletes any Sprite it created. Sprites of sessions that left the queue are deleted after `IDLE_SPRITE_TTL_HOURS`.
+When a session **suspends**, the orchestrator removes the service, releases the claim and lets the Sprite go to sleep. A **resume** claims the session again and starts the worker in the same Sprite. If the Sprite was deleted, Devin shows an operator message asking the user to start a new session. When a session **terminates**, its Sprite is deleted. A failed provision releases the claim and deletes any Sprite it created. When a session leaves the queue, the orchestrator stops its worker and retains the Sprite according to `IDLE_SPRITE_TTL_HOURS`.
 
-The orchestrator keeps no state it cannot rebuild: which sessions it serves comes from the queue filtered by its acceptor id, and each Sprite's name comes from its session id.
+Devin tracks claims by acceptor id. The orchestrator records the outpost and session in each session Sprite's Sprites 2 `external_group_id` and checks the current queue entry before collecting the Sprite. It adopts older template forks when serving or finishing the matching session. Older Sprites whose sessions already left the queue need manual cleanup because their ownership cannot be established.
 
 ## Deploy
 

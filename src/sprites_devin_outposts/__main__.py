@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import logging
 
+from . import sandbox
 from .config import get_settings
 from .devin import DevinClient
 from .orchestrator import Orchestrator, ensure_template
@@ -30,6 +31,19 @@ async def watch(devin: DevinClient, outpost_id: str, wake: asyncio.Event) -> Non
             await asyncio.sleep(5)
 
 
+async def renew_claims(orchestrator: Orchestrator) -> None:
+    settings = orchestrator.settings
+    interval = min(
+        settings.reconcile_interval_seconds, settings.claim_renew_margin_seconds / 3
+    )
+    while True:
+        try:
+            await orchestrator.renew_claims()
+        except Exception:
+            logger.exception("claim renewal pass failed")
+        await asyncio.sleep(interval)
+
+
 async def run() -> None:
     settings = get_settings()
     logging.basicConfig(
@@ -43,30 +57,37 @@ async def run() -> None:
     sprites = SpritesClient(settings.sprites_api_url, settings.sprite_token)
     try:
         outpost_id = await devin.resolve_outpost(settings.outpost)
-        checkpoint = await ensure_template(settings, sprites)
-        logger.info(
-            "serving outpost %s as %s from %s@%s",
-            outpost_id,
-            settings.acceptor_id,
-            settings.template_name,
-            checkpoint,
-        )
+        checkpoint = sandbox.template_checkpoint_id(settings.template_setup)
         orchestrator = Orchestrator(settings, devin, sprites, outpost_id, checkpoint)
-        wake = asyncio.Event()
-        watcher = asyncio.create_task(watch(devin, outpost_id, wake))
+        renewer = asyncio.create_task(renew_claims(orchestrator))
         try:
-            while True:
-                wake.clear()
-                try:
-                    await orchestrator.reconcile()
-                except Exception:
-                    logger.exception("reconcile failed")
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        wake.wait(), settings.reconcile_interval_seconds
-                    )
+            await ensure_template(settings, sprites, checkpoint)
+            logger.info(
+                "serving outpost %s as %s from %s@%s",
+                outpost_id,
+                settings.acceptor_id,
+                settings.template_name,
+                checkpoint,
+            )
+            wake = asyncio.Event()
+            watcher = asyncio.create_task(watch(devin, outpost_id, wake))
+            try:
+                while True:
+                    wake.clear()
+                    try:
+                        await orchestrator.reconcile()
+                    except Exception:
+                        logger.exception("reconcile failed")
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            wake.wait(), settings.reconcile_interval_seconds
+                        )
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
         finally:
-            watcher.cancel()
+            renewer.cancel()
+            await asyncio.gather(renewer, return_exceptions=True)
     finally:
         await devin.aclose()
         await sprites.aclose()

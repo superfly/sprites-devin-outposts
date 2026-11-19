@@ -1,10 +1,7 @@
 """The reconcile loop: one Sprite per claimed Devin session.
 
-Every pass re-lists the outpost's queue and converges, so a missed watch
-event or an orchestrator restart only costs latency. Which sessions are ours
-comes from the queue filtered by our acceptor id, and each session's Sprite
-has a name derived from its id, so the orchestrator keeps no state it cannot
-rebuild.
+Every pass re-lists the outpost's queue. Devin tracks claim ownership, and
+Sprite metadata records the owning outpost and session across restarts.
 
 - A pending session (not suspended or terminated) is claimed, up to
   ``MAX_CONCURRENT_SESSIONS``. Its Sprite is forked from the template, or
@@ -26,18 +23,21 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import Literal
+from weakref import WeakValueDictionary
 
 from . import sandbox
 from .config import Settings
 from .devin import DevinClient, QueueEntry
-from .sprites import SpritesClient, SpritesError
+from .sprites import SpritesClient
 
 logger = logging.getLogger(__name__)
 
 KEEP_AWAKE_MS = 10 * 60 * 1000
-# Sprites younger than this are never collected, so a list that raced a
-# fork cannot delete the new Sprite.
 GC_GRACE_SECONDS = 15 * 60
+CLEAN_EXIT_CHECKS = 5
+CLEAN_EXIT_INTERVAL_SECONDS = 1
+STOPPED_SESSION_STATES = ("suspended", "terminated")
+GROUP_PREFIX = "devin-outposts:"
 
 ActionKind = Literal["claim", "serve", "suspend", "terminate"]
 
@@ -46,8 +46,6 @@ ActionKind = Literal["claim", "serve", "suspend", "terminate"]
 class Action:
     kind: ActionKind
     session_id: str
-    # For serve: our claim's deadline is close, renew it.
-    renew: bool = False
 
 
 def plan(
@@ -55,8 +53,6 @@ def plan(
     *,
     acceptor_id: str,
     max_concurrent: int,
-    now: float,
-    renew_margin: float,
     skip: set[str] | frozenset[str] = frozenset(),
 ) -> list[Action]:
     """The actions for one pass, from the queue alone."""
@@ -72,11 +68,7 @@ def plan(
             actions.append(Action("suspend", entry.session_id))
         else:
             active += 1
-            renew = (
-                status.claim_deadline is None
-                or status.claim_deadline - now < renew_margin
-            )
-            actions.append(Action("serve", entry.session_id, renew=renew))
+            actions.append(Action("serve", entry.session_id))
 
     # A released suspended or terminated session leaves a pending row behind
     # until the queue sweeps it; claiming one would loop forever.
@@ -85,7 +77,7 @@ def plan(
             entry
             for entry in entries
             if entry.status.phase == "pending"
-            and entry.status.session_status not in ("suspended", "terminated")
+            and entry.status.session_status not in STOPPED_SESSION_STATES
             and entry.session_id not in skip
         ),
         key=lambda entry: (entry.metadata.created_at or 0, entry.session_id),
@@ -95,45 +87,25 @@ def plan(
     return actions
 
 
-def collectable(
-    sprites: list[dict],
-    entries: list[QueueEntry],
+def expired(
+    sprite: dict,
+    entry: QueueEntry | None,
     *,
-    prefix: str,
-    template: str,
     now: float,
     idle_ttl_seconds: float,
-) -> list[str]:
-    """Session Sprites to delete: those of terminated sessions at once, and
-    those of sessions out of the queue or suspended once idle past the TTL.
-    A TTL of 0 keeps them."""
-    by_name = {
-        sandbox.sprite_name(prefix, entry.session_id): entry for entry in entries
-    }
-    doomed = []
-    for sprite in sprites:
-        name = sprite.get("name", "")
-        if not name.startswith(prefix) or name == template:
-            continue
-        created = (sprite.get("created_at_ms") or 0) / 1000
-        if now - created < GC_GRACE_SECONDS:
-            continue
-        entry = by_name.get(name)
-        if entry is not None and entry.status.session_status == "terminated":
-            doomed.append(name)
-            continue
-        if idle_ttl_seconds <= 0:
-            continue
-        if entry is not None and entry.status.session_status != "suspended":
-            continue
-        last_used = max(
-            created,
-            (sprite.get("updated_at_ms") or 0) / 1000,
-            (entry.metadata.updated_at or 0) if entry is not None else 0,
-        )
-        if now - last_used > idle_ttl_seconds:
-            doomed.append(name)
-    return doomed
+) -> bool:
+    """Apply retention to a Sprite whose session is stopped or absent."""
+    if entry is not None and entry.status.session_status == "terminated":
+        return True
+    created_ms = sprite.get("created_at_ms")
+    if not created_ms or now - created_ms / 1000 < GC_GRACE_SECONDS:
+        return False
+    last_used = max(
+        created_ms / 1000,
+        (sprite.get("updated_at_ms") or 0) / 1000,
+        (entry.metadata.updated_at or 0) if entry is not None else 0,
+    )
+    return idle_ttl_seconds > 0 and now - last_used > idle_ttl_seconds
 
 
 @dataclass
@@ -147,9 +119,78 @@ class Orchestrator:
     # restart only resets the limit.
     starts: dict[str, int] = field(default_factory=dict)
     given_up: set[str] = field(default_factory=set)
+    claim_locks: WeakValueDictionary[str, asyncio.Lock] = field(
+        default_factory=WeakValueDictionary, init=False
+    )
 
     def name(self, session_id: str) -> str:
         return sandbox.sprite_name(self.settings.sprite_prefix, session_id)
+
+    @property
+    def group_prefix(self) -> str:
+        return f"{GROUP_PREFIX}{self.outpost_id}:"
+
+    def sprite_session(self, sprite: dict) -> str | None:
+        group_id = sprite.get("external_group_id") or ""
+        if not group_id.startswith(self.group_prefix):
+            return None
+        session_id = group_id.removeprefix(self.group_prefix)
+        name = sprite.get("name")
+        if session_id and name != self.settings.template_name:
+            try:
+                if name == self.name(session_id):
+                    return session_id
+            except ValueError:
+                pass
+        return None
+
+    def owns_claim(self, entry: QueueEntry) -> bool:
+        return (
+            entry.metadata.outpost_id == self.outpost_id
+            and entry.status.phase == "claimed"
+            and entry.status.acceptor_id == self.devin.acceptor_id
+        )
+
+    def renewal_due(self, entry: QueueEntry) -> bool:
+        deadline = entry.status.claim_deadline
+        return (
+            self.owns_claim(entry)
+            and entry.session_id not in self.given_up
+            and entry.status.session_status not in STOPPED_SESSION_STATES
+            and (
+                deadline is None
+                or deadline - time.time() <= self.settings.claim_renew_margin_seconds
+            )
+        )
+
+    async def renew_claims(self) -> None:
+        """Run independently of the Sprite API and the reconcile loop."""
+        entries, _ = await self.devin.list_all(self.outpost_id, owned_claims=True)
+        await asyncio.gather(
+            *(
+                self._renew_claim(entry.session_id)
+                for entry in entries
+                if self.renewal_due(entry)
+            )
+        )
+
+    async def _renew_claim(self, session_id: str) -> None:
+        try:
+            async with self.claim_locks.setdefault(session_id, asyncio.Lock()):
+                # A local release may have completed since the queue listing.
+                current = await self.devin.get(session_id)
+                if (
+                    current is not None
+                    and self.renewal_due(current)
+                    and await self.devin.claim(session_id) is None
+                ):
+                    logger.warning("lost the claim on %s", session_id)
+        except Exception:
+            logger.exception("could not renew the claim on %s", session_id)
+
+    async def _release(self, session_id: str) -> None:
+        async with self.claim_locks.setdefault(session_id, asyncio.Lock()):
+            await self.devin.release(session_id)
 
     async def reconcile(self) -> None:
         entries, _ = await self.devin.list_all(self.outpost_id)
@@ -158,15 +199,14 @@ class Orchestrator:
             entries,
             acceptor_id=self.devin.acceptor_id,
             max_concurrent=self.settings.max_concurrent_sessions,
-            now=time.time(),
-            renew_margin=self.settings.claim_renew_margin_seconds,
             skip=self.given_up,
         )
         results = await asyncio.gather(
             *(self._apply(action, by_id[action.session_id]) for action in actions),
+            self.collect(by_id, busy={action.session_id for action in actions}),
             return_exceptions=True,
         )
-        for action, result in zip(actions, results, strict=True):
+        for action, result in zip(actions, results[:-1], strict=True):
             if isinstance(result, BaseException):
                 logger.error(
                     "%s %s failed: %s",
@@ -175,26 +215,53 @@ class Orchestrator:
                     result,
                     exc_info=result,
                 )
-        await self.collect(entries)
+        if isinstance(results[-1], BaseException):
+            raise results[-1]
 
     async def _apply(self, action: Action, entry: QueueEntry) -> None:
         match action.kind:
             case "claim":
                 await self.claim(entry)
             case "serve":
-                await self.serve(entry, renew=action.renew)
-            case "suspend":
-                await self.suspend(entry.session_id)
-            case "terminate":
-                await self.terminate(entry.session_id)
+                await self.serve(entry)
+            case "suspend" | "terminate":
+                current = await self.devin.get(entry.session_id)
+                await self._finish(entry.session_id, current)
 
     async def claim(self, entry: QueueEntry) -> None:
-        claimed = await self.devin.claim(entry.session_id)
+        async with self.claim_locks.setdefault(entry.session_id, asyncio.Lock()):
+            claimed = await self.devin.claim(entry.session_id)
         if claimed is None:
-            logger.info("session %s was claimed by another worker", entry.session_id)
+            logger.info("session %s is no longer available to claim", entry.session_id)
+            return
+        if (
+            not self.owns_claim(claimed)
+            or claimed.status.session_status in STOPPED_SESSION_STATES
+        ):
             return
         logger.info("claimed %s (%s)", entry.session_id, claimed.spec.kind)
         await self.start_worker(claimed)
+
+    async def _session_sprite(self, entry: QueueEntry) -> dict | None:
+        """Read an owned Sprite, migrating legacy template forks for known sessions."""
+        name = self.name(entry.session_id)
+        sprite = await self.sprites.get(name)
+        if sprite is None or self.sprite_session(sprite) == entry.session_id:
+            return sprite
+        origin = sprite.get("fork_origin") or {}
+        if (
+            entry.metadata.outpost_id == self.outpost_id
+            and name != self.settings.template_name
+            and not (sprite.get("external_group_id") or "").startswith(GROUP_PREFIX)
+            and origin.get("source_compute_ref")
+            == f"default/{self.settings.template_name}"
+            and (origin.get("checkpoint_id") or "").startswith("outpost-template-")
+        ):
+            await self.sprites.set_external_group_id(
+                name, self.group_prefix + entry.session_id
+            )
+            return sprite
+        raise RuntimeError(f"Sprite {name} is not owned by session {entry.session_id}")
 
     async def start_worker(self, claimed: QueueEntry) -> None:
         """Provision the session's Sprite and start devin-remote in it. On
@@ -204,31 +271,44 @@ class Orchestrator:
         name = self.name(session_id)
         starts = self.starts.get(session_id, 0) + 1
         self.starts[session_id] = starts
-        if starts > self.settings.worker_start_limit:
-            logger.error(
-                "giving up on %s after %d worker starts", session_id, starts - 1
-            )
-            self.given_up.add(session_id)
-            await self._stop_worker(name)
-            await self.devin.release(session_id)
-            return
         created = False
         try:
-            if await self.sprites.get(name) is None:
+            sprite = await self._session_sprite(claimed)
+            if starts > self.settings.worker_start_limit:
+                logger.error(
+                    "giving up on %s after %d worker starts", session_id, starts - 1
+                )
+                self.given_up.add(session_id)
+                if sprite is not None:
+                    await self._stop_worker(name)
+                await self._release(session_id)
+                return
+            if sprite is None:
                 if claimed.spec.kind == "resume":
-                    logger.warning(
-                        "resuming %s without its Sprite: its files are gone", session_id
+                    logger.error("cannot resume %s: its Sprite is missing", session_id)
+                    await self.devin.operator_message(
+                        session_id,
+                        "This session cannot resume because its Sprite and saved files "
+                        "are missing. Start a new session to continue.",
                     )
+                    self.given_up.add(session_id)
+                    await self._release(session_id)
+                    return
                 await self.sprites.fork(
                     self.settings.template_name, self.template_checkpoint, name
                 )
                 created = True
+                await self.sprites.set_external_group_id(
+                    name, self.group_prefix + session_id
+                )
             await self._provision(name, claimed)
             logger.info("serving %s in Sprite %s", session_id, name)
         except Exception:
-            await self.devin.release(session_id)
-            if created:
-                await self.sprites.delete(name)
+            try:
+                if created:
+                    await self.sprites.delete(name)
+            finally:
+                await self._release(session_id)
             raise
 
     async def _provision(self, name: str, claimed: QueueEntry) -> None:
@@ -275,27 +355,39 @@ class Orchestrator:
             ),
         )
 
-    async def serve(self, entry: QueueEntry, *, renew: bool) -> None:
+    async def serve(self, entry: QueueEntry) -> None:
         """Keep a running session of ours served."""
         session_id = entry.session_id
+        if session_id in self.given_up:
+            await self._release(session_id)
+            return
         name = self.name(session_id)
         service = None
-        if await self.sprites.get(name) is not None:
+        if await self._session_sprite(entry) is not None:
             service = await self.sprites.get_service(name, sandbox.SERVICE)
         runtime = (service or {}).get("runtime") or {}
         if runtime.get("running"):
             await self.sprites.keep_awake(name, KEEP_AWAKE_MS)
-            if renew and await self.devin.claim(session_id) is None:
-                logger.warning("lost the claim on %s", session_id)
             return
         if runtime.get("error") == "vm_not_running" and runtime.get("status") is None:
             # Asleep despite the lease (an orchestrator outage): wake it and
             # let its service come back.
             logger.info("waking Sprite %s", name)
             await self.sprites.keep_awake(name, KEEP_AWAKE_MS)
-            if renew:
-                await self.devin.claim(session_id)
             return
+        if runtime.get("last_exit_status") == 0:
+            for attempt in range(CLEAN_EXIT_CHECKS):
+                if attempt:
+                    await asyncio.sleep(CLEAN_EXIT_INTERVAL_SECONDS)
+                current = await self.devin.get(session_id)
+                if (
+                    current is None
+                    or current.status.session_status in STOPPED_SESSION_STATES
+                ):
+                    await self._finish(session_id, current)
+                    return
+                if not self.owns_claim(current):
+                    return
         # No Sprite, no service, or a worker that exited while the session
         # is live: start it again with a fresh connect token.
         if service is not None:
@@ -305,61 +397,98 @@ class Orchestrator:
                 runtime.get("status"),
                 runtime.get("last_exit_status"),
             )
-        claimed = await self.devin.claim(session_id)
-        if claimed is None:
-            logger.warning("lost the claim on %s", session_id)
-            return
-        await self.start_worker(claimed)
+        await self.claim(entry)
 
-    async def suspend(self, session_id: str) -> None:
-        """Release the claim but keep the Sprite and its files."""
+    async def _finish(self, session_id: str, current: QueueEntry | None) -> None:
+        """Stop a worker for a confirmed suspend, termination, or disappearance."""
         name = self.name(session_id)
-        await self._stop_worker(name)
-        await self.devin.release(session_id)
+        if current is None:
+            sprite = await self.sprites.get(name)
+            if sprite is not None and self.sprite_session(sprite) == session_id:
+                await self._stop_worker(name)
+            self.starts.pop(session_id, None)
+            self.given_up.discard(session_id)
+            return
+        if not self.inactive(current) and not (
+            self.owns_claim(current)
+            and current.status.session_status in STOPPED_SESSION_STATES
+        ):
+            return
+        sprite = await self._session_sprite(current)
+        if current.status.session_status == "terminated":
+            if sprite is not None:
+                await self.sprites.delete(name)
+            self.given_up.discard(session_id)
+        elif sprite is not None:
+            await self._stop_worker(name)
+        if self.owns_claim(current):
+            await self._release(session_id)
         self.starts.pop(session_id, None)
-        logger.info("session %s suspended; Sprite %s kept", session_id, name)
-
-    async def terminate(self, session_id: str) -> None:
-        await self.devin.release(session_id)
-        await self.sprites.delete(self.name(session_id))
-        self.starts.pop(session_id, None)
-        self.given_up.discard(session_id)
-        logger.info("session %s terminated; Sprite deleted", session_id)
 
     async def _stop_worker(self, name: str) -> None:
         """Remove the service, so a later wake does not start it with a
         stale token, and let the Sprite idle."""
-        if await self.sprites.get(name) is None:
-            return
-        await self.sprites.delete_service(name, sandbox.SERVICE)
-        await self.sprites.release_keep_awake(name)
+        try:
+            await self.sprites.delete_service(name, sandbox.SERVICE)
+        finally:
+            await self.sprites.release_keep_awake(name)
 
-    async def collect(self, entries: list[QueueEntry]) -> None:
+    def inactive(self, entry: QueueEntry | None) -> bool:
+        return entry is None or (
+            entry.metadata.outpost_id == self.outpost_id
+            and entry.status.phase == "pending"
+            and entry.status.session_status in STOPPED_SESSION_STATES
+        )
+
+    async def collect(self, entries: dict[str, QueueEntry], *, busy: set[str]) -> None:
         sprites = await self.sprites.list_sprites(self.settings.sprite_prefix)
-        for name in collectable(
-            sprites,
-            entries,
-            prefix=self.settings.sprite_prefix,
-            template=self.settings.template_name,
-            now=time.time(),
-            idle_ttl_seconds=self.settings.idle_sprite_ttl_hours * 3600,
+        ttl = self.settings.idle_sprite_ttl_hours * 3600
+        for sprite in sprites:
+            session_id = self.sprite_session(sprite)
+            if session_id is None or session_id in busy:
+                continue
+            entry = entries.get(session_id)
+            if not self.inactive(entry):
+                continue
+            if sandbox.SERVICE not in (sprite.get("services") or {}) and not expired(
+                sprite, entry, now=time.time(), idle_ttl_seconds=ttl
+            ):
+                continue
+            try:
+                await self._collect_sprite(session_id, ttl)
+            except Exception:
+                logger.exception("could not clean up Sprite for %s", session_id)
+
+    async def _collect_sprite(self, session_id: str, ttl: float) -> None:
+        name = self.name(session_id)
+        sprite = await self.sprites.get(name)
+        if sprite is None or self.sprite_session(sprite) != session_id:
+            return
+        # A fresh read protects sessions queued since the list, including a
+        # resume that is pending and has not claimed a worker yet.
+        current = await self.devin.get(session_id)
+        if not self.inactive(current):
+            return
+        if sandbox.SERVICE in (sprite.get("services") or {}):
+            await self._stop_worker(name)
+            current = await self.devin.get(session_id)
+        if self.inactive(current) and expired(
+            sprite, current, now=time.time(), idle_ttl_seconds=ttl
         ):
             logger.info("deleting unused Sprite %s", name)
-            try:
-                await self.sprites.delete(name)
-            except SpritesError as e:
-                logger.warning("could not delete %s: %s", name, e)
+            await self.sprites.delete(name)
 
 
-async def ensure_template(settings: Settings, sprites: SpritesClient) -> str:
-    """Make sure the template Sprite has its checkpoint; return its id."""
+async def ensure_template(
+    settings: Settings, sprites: SpritesClient, checkpoint_id: str
+) -> None:
+    """Make sure the template Sprite has its checkpoint."""
     name = settings.template_name
-    checkpoint_id = sandbox.template_checkpoint_id(settings.template_setup)
     if await sprites.get(name) is None:
         logger.info("creating template Sprite %s", name)
         await sprites.create(name)
     elif checkpoint_id in await sprites.checkpoints(name):
-        return checkpoint_id
+        return
 
     logger.info("preparing template %s for checkpoint %s", name, checkpoint_id)
     env = {
@@ -376,4 +505,3 @@ async def ensure_template(settings: Settings, sprites: SpritesClient) -> str:
             timeout_ms=600_000,
         )
     await sprites.checkpoint(name, checkpoint_id, "Devin Outposts session template")
-    return checkpoint_id

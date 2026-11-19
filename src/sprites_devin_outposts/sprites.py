@@ -85,19 +85,33 @@ class SpritesClient:
 
     async def list_sprites(self, prefix: str) -> list[dict[str, Any]]:
         sprites: list[dict[str, Any]] = []
-        params = {"prefix": prefix, "max_results": "500"}
+        params = {"prefix": prefix, "page_size": "100"}
         while True:
-            page = (await self._request("GET", "/sprites", params=params)).json()
-            sprites.extend(page.get("sprites", []))
-            if not page.get("has_more"):
+            response = await self._request(
+                "GET", "/clusters/default/sprites", params=params
+            )
+            page = response.json()
+            sprites.extend(page["data"])
+            cursor = page["pagination"].get("next_page_token")
+            if not cursor:
                 return sprites
-            params["continuation_token"] = page["next_continuation_token"]
+            params["page_token"] = cursor
 
     async def create(self, name: str, config: dict[str, Any] | None = None) -> None:
         body: dict[str, Any] = {"name": name}
         if config:
             body["config"] = config
         await self._request("POST", "/sprites", json=body)
+
+    async def set_external_group_id(self, name: str, group_id: str) -> None:
+        result = await self._stream(
+            "PUT", f"/sprites/{name}", json={"external_group_id": group_id}
+        )
+        if (
+            result.get("type") != "sprite"
+            or result.get("external_group_id") != group_id
+        ):
+            raise SpritesError(f"ownership update for Sprite {name} was not confirmed")
 
     async def delete(self, name: str) -> None:
         """Delete a Sprite and wait until it is gone."""

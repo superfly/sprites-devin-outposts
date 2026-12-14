@@ -9,7 +9,14 @@ dependencies = [
     "pydantic>=2.11",
     "pydantic-settings>=2.7",
 ]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+# Deployed from a checkout, not published to PyPI.
 classifiers = ["Private :: Do Not Upload"]
+
+[project.urls]
+Repository = "https://github.com/superfly/sprites-devin-outposts"
+Issues = "https://github.com/superfly/sprites-devin-outposts/issues"
 
 [project.scripts]
 sprites-devin-outposts = "sprites_devin_outposts.__main__:main"

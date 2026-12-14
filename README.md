@@ -22,13 +22,15 @@ Devin tracks claims by acceptor id. The orchestrator records the outpost and ses
 
 ## Deploy
 
-You need [`flyctl`](https://fly.io/docs/flyctl/install/), a Devin account with Outposts (Pro, Max or Teams), and a Sprites organization.
+You need [`flyctl`](https://fly.io/docs/flyctl/install/), a Devin account with Outposts (Pro, Max or Teams), and a Sprites organization on Sprites 2, which the orchestrator needs for fork.
 
 1. In Devin, open **Settings → Environment → Outposts** and create a shared Linux outpost. Copy its token, or create a v3 service-user token with **Outposts write**.
 2. In the Sprites dashboard, create an access token with the restricted prefix `outpost-`. The orchestrator then cannot touch any other Sprite.
-3. Configure and deploy:
+3. Configure and deploy from a checkout of this repository:
 
 ```sh
+git clone https://github.com/superfly/sprites-devin-outposts.git
+cd sprites-devin-outposts
 fly launch --no-deploy
 fly secrets set OUTPOST=my-outpost DEVIN_OUTPOSTS_TOKEN=... SPRITE_TOKEN=...
 fly deploy
@@ -87,6 +89,10 @@ uv run ruff format --check && uv run ruff check
 uv run pyrefly check
 uv run pytest
 ```
+
+## Security
+
+Report vulnerabilities to security@fly.io, not in a public issue. See [Fly.io's security policy](https://docs.fly.io/security).
 
 ## License
 

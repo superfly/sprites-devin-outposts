@@ -22,10 +22,16 @@ Devin tracks claims by acceptor id. The orchestrator records the outpost and ses
 
 ## Deploy
 
-You need [`flyctl`](https://fly.io/docs/flyctl/install/), a Devin account with Outposts (Pro, Max or Teams), and a Sprites organization on Sprites 2, which the orchestrator needs for fork.
+You need [`flyctl`](https://fly.io/docs/flyctl/install/) v0.5.34 or later, a Devin account with Outposts (Pro, Max or Teams), and a Sprites organization on Sprites 2, which the orchestrator needs for fork.
 
 1. In Devin, open **Settings → Environment → Outposts** and create a shared Linux outpost. Copy its token, or create a v3 service-user token with **Outposts write**.
-2. In the Sprites dashboard, create an access token with the restricted prefix `outpost-`. The orchestrator then cannot touch any other Sprite.
+2. Create a Sprites token limited to the `outpost-` prefix, so the orchestrator cannot touch any other Sprite:
+
+   ```sh
+   fly tokens create sprites --org my-org --name devin-outposts --name-prefix outpost-
+   ```
+
+   Use the printed token as `SPRITE_TOKEN`. Revoking `devin-outposts` in the organization's Sprites tokens revokes it.
 3. Configure and deploy from a checkout of this repository:
 
 ```sh
@@ -37,7 +43,7 @@ fly deploy
 fly scale count 1
 ```
 
-Run exactly one Machine: a second one would share the acceptor id. Start a session in Devin Cloud on your outpost, or in Slack with `!outpost my-outpost`. See the Sprites with `sprite list`, and connect to one with `sprite console outpost-<session id>`.
+Run exactly one Machine: a second one would share the acceptor id. Start a session in Devin Cloud on your outpost, or in Slack with `!outpost my-outpost`. See the Sprites with `fly sprites list --org my-org`, and connect to one with `fly sprites console --org my-org -s outpost-<session id>`. The `sprite` CLI doesn't work with Sprites 2.
 
 ## Configuration
 
